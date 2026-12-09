@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Build and upload release archives for this version.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      RELEASE_VERSION: ${{ inputs.release_version }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux
+          rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
+      - name: Check and build Rust helper
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --offline --all-targets -- -D warnings
+          cargo test --locked --offline
+          cargo build --release --locked --offline
+      - name: Run tmux acceptance tests
+        run: |
+          install -D -m 755 target/release/tmux-procinfo bin/tmux-procinfo
+          python3 -B -m unittest discover -s tests -v
+      - name: Build the static release binary
+        if: inputs.release_version != ''
+        env:
+          LC_ALL: C
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "$TARGET"
+          # musl-gcc otherwise adds an interpreter to the x86-64 static PIE.
+          cargo rustc --release --locked --offline --target "$TARGET" \
+            --config "target.$TARGET.linker=\"musl-gcc\"" -- -C link-arg=-Wl,--no-dynamic-linker
+          helper="target/$TARGET/release/tmux-procinfo"
+          program_headers=$(readelf -W -l "$helper")
+          dynamic_entries=$(readelf -W -d "$helper")
+          if grep -q 'INTERP' <<< "$program_headers" || grep -q '(NEEDED)' <<< "$dynamic_entries"; then
+            printf 'Expected a static release binary.\n' >&2
+            exit 1
+          fi
+      - name: Package and test the plugin
+        if: inputs.release_version != ''
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          archive=$(scripts/package.sh "target/$TARGET/release/tmux-procinfo" dist)
+          if [[ "$archive" != "dist/tmux-procinfo-$RELEASE_VERSION-linux-$ARCH.tar.gz" ]]; then
+            printf 'Release version must match Cargo.toml.\n' >&2
+            exit 1
+          fi
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf -- "$smoke_dir"' EXIT
+          tar -xzf "$archive" -C "$smoke_dir"
+          cp -R tests "$smoke_dir/tmux-procinfo/"
+          cd "$smoke_dir/tmux-procinfo"
+          python3 -B -m unittest discover -s tests -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.release_version != ''
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/tmux-procinfo-${{ inputs.release_version }}-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0

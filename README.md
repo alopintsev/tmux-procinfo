@@ -23,23 +23,90 @@ Linux x86-64 and ARM64 are the intended release platforms. macOS and BSD are
 not implemented. On a restrictive procfs mount, some process details may be
 unavailable.
 
+## Install with one copy-paste block
+
+Run this inside your own tmux session on a Linux host. It downloads the
+matching release archive, verifies its checksum, and installs only in your
+home directory. No `sudo`, Rust, Python or TPM is needed. The selected version
+must be a published GitHub release with binary assets; a draft or an Actions
+artifact is not a public release download.
+
+```sh
+sh <<'INSTALL_TMUX_PROCINFO'
+set -eu
+
+[ "$(uname -s)" = Linux ] || {
+    echo 'Linux is required.' >&2
+    exit 1
+}
+[ -n "${TMUX:-}" ] || {
+    echo 'Run this inside your tmux session.' >&2
+    exit 1
+}
+for tool in tmux curl sha256sum tar awk sort head; do
+    command -v "$tool" >/dev/null || {
+        echo "Required command is missing: $tool" >&2
+        exit 1
+    }
+done
+tmux_version=$(tmux display-message -p '#{version}')
+oldest=$(printf '%s\n' 3.3a "$tmux_version" | LC_ALL=C sort -V | head -n 1)
+[ "$oldest" = 3.3a ] || {
+    echo "tmux 3.3a or newer is required (server: $tmux_version)." >&2
+    exit 1
+}
+arch=$(uname -m)
+case "$arch" in
+    x86_64|aarch64) ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+
+version=0.1.0
+archive="tmux-procinfo-$version-linux-$arch.tar.gz"
+base="https://github.com/alopintsev/tmux-procinfo/releases/download/v$version"
+procinfo_tmp=$(mktemp -d)
+trap 'rm -rf "$procinfo_tmp"' 0
+trap 'exit 1' HUP INT TERM
+cd "$procinfo_tmp"
+
+curl -fsSL --proto '=https' --proto-redir '=https' \
+    "$base/$archive" -o "$archive"
+curl -fsSL --proto '=https' --proto-redir '=https' \
+    "$base/SHA256SUMS" -o SHA256SUMS
+awk -v file="$archive" '$2 == file { print }' SHA256SUMS | sha256sum -c -
+
+mkdir -p "$HOME/.tmux/plugins"
+tar -xzf "$archive" -C "$HOME/.tmux/plugins"
+line="run-shell '~/.tmux/plugins/tmux-procinfo/procinfo.tmux'"
+conf="$HOME/.tmux.conf"
+if ! grep -Fxq -- "$line" "$conf" 2>/dev/null; then
+    printf '\n%s\n' "$line" >> "$conf"
+fi
+tmux run-shell 'exec "$HOME/.tmux/plugins/tmux-procinfo/procinfo.tmux"'
+echo 'Installed. Run sleep 30 and press Ctrl-T.'
+INSTALL_TMUX_PROCINFO
+```
+
+Each user runs the block under their own account. It configures that user's
+tmux server. Repeating the block does not duplicate the configuration line.
+
 ## Install with TPM and build from source
 
 Put this before TPM's initialization line in `~/.tmux.conf`:
 
 ```tmux
-set -g @plugin 'git@github.com:alopintsev/tmux-procinfo.git'
+set -g @plugin 'alopintsev/tmux-procinfo'
 ```
 
-While the repository is private, Git must have SSH access to your GitHub
-account. The plugin works the same after the repository becomes public.
+For a private fork, use its SSH clone URL instead and give Git on the tmux
+host read access to that repository.
 
 Press **prefix + I** to fetch the plugin. Build the helper on the Linux host
 where tmux runs, then load the plugin again:
 
 ```sh
 ~/.tmux/plugins/tmux-procinfo/scripts/build.sh
-tmux run-shell "$HOME/.tmux/plugins/tmux-procinfo/procinfo.tmux"
+tmux run-shell 'exec "$HOME/.tmux/plugins/tmux-procinfo/procinfo.tmux"'
 ```
 
 The launcher reports a missing helper until the build is complete. It never
@@ -145,18 +212,36 @@ tmux's `#{pane_pid}` for that pane. The plugin always supplies this anchor.
 The optional `--tty`-only CLI mode cannot distinguish different devpts mounts
 that reuse device numbers while sharing process visibility.
 
-The GitHub CI matrix tests native Linux x86-64 and ARM64 builds. A manually
-dispatched `Draft release` workflow also builds static musl helpers, tests
-them, and creates a draft release with SHA-256 checksums. It requires an
-existing `v<version>` tag matching `Cargo.toml`:
+Every GitHub CI run tests native Linux x86-64 and ARM64, builds static musl
+helpers, and tests the extracted packages. The run's **Artifacts** section
+contains a combined `tmux-procinfo-<version>` download with both archives and
+`SHA256SUMS`. Downloading Actions artifacts requires GitHub sign-in.
+
+Pushing a `v<version>` tag automatically runs **Draft release** and attaches
+the CI-built packages to a draft. The tag must match `Cargo.toml`.
+To build an existing release tag with the current workflow, select
+**Actions → Draft release → Run workflow**, leave the branch at `main`, and
+enter its version without `v`. The command-line equivalent is:
 
 ```sh
-gh workflow run release.yml --ref v0.1.0 -f version=0.1.0
+gh workflow run release.yml --ref main -f version=0.1.0
 ```
 
-The workflow must first exist on the repository's default branch. Review and
-publish its draft explicitly in GitHub. No workflow publishes a public release
-automatically. Source archives are supplied by GitHub from the release tag.
+Maintainers using Git SSH without GitHub API authentication can instead push
+an explicit `build/v<version>` tag at the current workflow commit. This runs
+the current automation against the existing immutable `v<version>` source
+tag; it does not move that release tag. For example:
+
+```sh
+git tag build/v0.1.0
+git push origin build/v0.1.0
+```
+
+Review and publish the resulting draft explicitly in GitHub. The workflow
+can update its known binary assets in an existing draft, but refuses to
+overwrite a published release. No workflow changes repository visibility or
+publishes a public release automatically. GitHub supplies source archives
+from the release tag.
 
 ## License
 

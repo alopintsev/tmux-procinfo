@@ -7,9 +7,17 @@ on:
   workflow_call:
     inputs:
       release_version:
-        description: Build and upload release archives for this version.
+        description: Required Cargo package version for a release build.
         type: string
         default: ''
+      source_ref:
+        description: Source ref to build. Defaults to the triggering commit.
+        type: string
+        default: ''
+    outputs:
+      artifact_name:
+        description: Combined artifact containing both archives and their SHA256SUMS.
+        value: ${{ jobs.bundle.outputs.artifact_name }}
 
 permissions:
   contents: read
@@ -33,11 +41,12 @@ jobs:
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tmux
+          sudo apt-get install -y --no-install-recommends tmux musl-tools
           rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
       - name: Check and build Rust helper
         run: |
@@ -50,11 +59,9 @@ jobs:
           install -D -m 755 target/release/tmux-procinfo bin/tmux-procinfo
           python3 -B -m unittest discover -s tests -v
       - name: Build the static release binary
-        if: inputs.release_version != ''
         env:
           LC_ALL: C
         run: |
-          sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add "$TARGET"
           # musl-gcc otherwise adds an interpreter to the x86-64 static PIE.
           cargo rustc --release --locked --offline --target "$TARGET" \
@@ -67,12 +74,17 @@ jobs:
             exit 1
           fi
       - name: Package and test the plugin
-        if: inputs.release_version != ''
+        id: package
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           archive=$(scripts/package.sh "target/$TARGET/release/tmux-procinfo" dist)
-          if [[ "$archive" != "dist/tmux-procinfo-$RELEASE_VERSION-linux-$ARCH.tar.gz" ]]; then
+          archive_pattern="^dist/tmux-procinfo-([0-9]+\.[0-9]+\.[0-9]+)-linux-$ARCH\.tar\.gz$"
+          if [[ ! "$archive" =~ $archive_pattern ]]; then
+            printf 'Unexpected package path: %s\n' "$archive" >&2
+            exit 1
+          fi
+          if [[ -n "$RELEASE_VERSION" && "${BASH_REMATCH[1]}" != "$RELEASE_VERSION" ]]; then
             printf 'Release version must match Cargo.toml.\n' >&2
             exit 1
           fi
@@ -81,11 +93,48 @@ jobs:
           tar -xzf "$archive" -C "$smoke_dir"
           cp -R tests "$smoke_dir/tmux-procinfo/"
           cd "$smoke_dir/tmux-procinfo"
-          python3 -B -m unittest discover -s tests -v
+          python3 -B -m unittest discover -s tests -p test_integration.py -v
+          printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.release_version != ''
         with:
           name: linux-${{ matrix.arch }}
-          path: dist/tmux-procinfo-${{ inputs.release_version }}-linux-${{ matrix.arch }}.tar.gz
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          compression-level: 0
+
+  bundle:
+    name: Bundle Linux packages
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      artifact_name: ${{ steps.checksums.outputs.artifact_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Calculate checksums
+        id: checksums
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          arm_archives=(tmux-procinfo-*-linux-aarch64.tar.gz)
+          if (( ${#arm_archives[@]} != 1 )) ||
+            [[ ! "${arm_archives[0]}" =~ ^tmux-procinfo-([0-9]+\.[0-9]+\.[0-9]+)-linux-aarch64\.tar\.gz$ ]]; then
+            printf 'Expected exactly one ARM64 package with a version in its name.\n' >&2
+            exit 1
+          fi
+          artifact_name="tmux-procinfo-${BASH_REMATCH[1]}"
+          sha256sum "${arm_archives[0]}" "$artifact_name-linux-x86_64.tar.gz" > SHA256SUMS
+          printf 'artifact_name=%s\n' "$artifact_name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.checksums.outputs.artifact_name }}
+          path: |
+            dist/${{ steps.checksums.outputs.artifact_name }}-linux-aarch64.tar.gz
+            dist/${{ steps.checksums.outputs.artifact_name }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
